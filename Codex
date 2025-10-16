@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+Malicious URL scorer (heuristic) -> score 1..100
+Paste this into any Python 3 online compiler and run.
+
+Usage:
+  - run script and enter a URL when prompted
+  - or call score_url(url) from another script
+
+Notes:
+  - Heuristic-based: false positives/negatives possible.
+  - For production use, combine with threat intel, sandboxing, and ML trained on labeled data.
+"""
+
+import re
+import math
+from urllib.parse import urlparse, unquote
+from collections import Counter
+
+# ---------- Config / heuristics ----------
+SUSPICIOUS_KEYWORDS = [
+    "login", "verify", "update", "secure", "bank", "account", "webscr", "signin",
+    "confirm", "pay", "ebay", "appleid", "paypal", "checkout", "invoice"
+]
+SUSPICIOUS_TLDS = [
+    "zip", "review", "country", "kim", "work", "racing", "gq", "tk", "cn", "ru"
+]  # some TLDs historically abused more often
+MAX_LENGTH = 200  # for normalization
+
+# ---------- helper functions ----------
+def hostname_has_ip(hostname: str) -> bool:
+    # IPv4 dotted quad
+    return bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", hostname))
+
+def shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freqs = Counter(s)
+    L = len(s)
+    entropy = -sum((f/L) * math.log2(f/L) for f in freqs.values())
+    return entropy
+
+def count_suspicious_keywords(url_lower: str) -> int:
+    return sum(1 for kw in SUSPICIOUS_KEYWORDS if kw in url_lower)
+
+def tld_from_hostname(hostname: str) -> str:
+    if "." not in hostname:
+        return ""
+    parts = hostname.lower().split(".")
+    return parts[-1]
+
+# ---------- scoring components ----------
+def score_length(url: str) -> float:
+    L = len(url)
+    # longer often more suspicious — score 0..1
+    return min(1.0, max(0.0, (L - 30) / (MAX_LENGTH - 30)))  # below 30 -> 0, near MAX_LENGTH -> 1
+
+def score_entropy(url: str) -> float:
+    # entropy normalized roughly between 0 and ~4.5 -> map to 0..1 (cap at 5)
+    ent = shannon_entropy(url)
+    return min(1.0, ent / 5.0)
+
+def score_keywords(url_lower: str) -> float:
+    c = count_suspicious_keywords(url_lower)
+    # more keywords -> more suspicious, cap at 5
+    return min(1.0, c / 3.0)
+
+def score_ip(hostname: str) -> float:
+    return 1.0 if hostname_has_ip(hostname) else 0.0
+
+def score_tld(hostname: str) -> float:
+    tld = tld_from_hostname(hostname)
+    return 1.0 if tld in SUSPICIOUS_TLDS else 0.0
+
+def score_special_chars(url: str) -> float:
+    # presence of @, excessive hyphens, many dots or URL-encoded parts is suspicious
+    score = 0.0
+    if "@" in url:
+        score += 0.6
+    hyphens = url.count("-")
+    if hyphens > 3:
+        score += min(0.3, (hyphens - 3) * 0.05)
+    dots = url.count(".")
+    if dots > 5:
+        score += 0.2
+    if "%" in url and url.count("%") > 3:
+        score += 0.2
+    return min(1.0, score)
+
+def score_subdomains(hostname: str) -> float:
+    if not hostname:
+        return 0.0
+    parts = hostname.split(".")
+    # many subdomains often used in phishing (e.g., bank.login.example.com)
+    sub_count = max(0, len(parts) - 2)
+    return min(1.0, sub_count / 4.0)  # 4 or more -> near 1
+
+# ---------- final combine ----------
+def score_url(url: str) -> dict:
+    try:
+        parsed = urlparse(url if "://" in url else "http://" + url)
+    except Exception:
+        parsed = urlparse("http://" + url)
+    hostname = parsed.hostname or ""
+    path_and_query = (parsed.path or "") + (parsed.query or "") + (parsed.fragment or "")
+    full = (hostname + path_and_query).lower()
+    raw = url.strip()
+
+    # compute component scores (0..1)
+    s_len = score_length(raw)
+    s_ent = score_entropy(raw)
+    s_kw  = score_keywords(full)
+    s_ip  = score_ip(hostname)
+    s_tld = score_tld(hostname)
+    s_spc = score_special_chars(raw)
+    s_sub = score_subdomains(hostname)
+
+    # weights: tuneable. More weight to keywords, IP, special chars, entropy.
+    weights = {
+        "length": 0.10,
+        "entropy": 0.18,
+        "keywords": 0.20,
+        "ip": 0.18,
+        "tld": 0.06,
+        "special": 0.18,
+        "subdomains": 0.10
+    }
+
+    # combine into 0..1 suspiciousness
+    combined = (
+        s_len * weights["length"] +
+        s_ent * weights["entropy"] +
+        s_kw  * weights["keywords"] +
+        s_ip  * weights["ip"] +
+        s_tld * weights["tld"] +
+        s_spc * weights["special"] +
+        s_sub * weights["subdomains"]
+    )
+
+    # map to 1..100 scale (1 safest, 100 most suspicious)
+    score_1_100 = int(round(1 + combined * 99))
+    score_1_100 = max(1, min(100, score_1_100))
+
+    # breakdown for explainability
+    breakdown = {
+        "length_score": round(s_len, 3),
+        "entropy_score": round(s_ent, 3),
+        "keyword_score": round(s_kw, 3),
+        "ip_score": round(s_ip, 3),
+        "tld_score": round(s_tld, 3),
+        "special_chars_score": round(s_spc, 3),
+        "subdomain_score": round(s_sub, 3),
+        "combined_0_1": round(combined, 4),
+        "final_1_100": score_1_100,
+        "hostname": hostname
+    }
+
+    return breakdown
+
+# ---------- CLI ----------
+def pretty_print(result: dict, url: str):
+    print("\nURL:", url)
+    print("Hostname:", result["hostname"] or "(none)")
+    print("Final score (1=very likely safe, 100=very suspicious):", result["final_1_100"])
+    print("\nComponent scores (0..1):")
+    for k in ("length_score", "entropy_score", "keyword_score", "ip_score",
+              "tld_score", "special_chars_score", "subdomain_score"):
+        print(f" - {k.replace('_',' ').capitalize():25s}: {result[k]}")
+    print("\nNote: This is heuristic. Use in combination with external threat feeds, sandboxing, and user-training.")
+
+if _name_ == "_main_":
+    print("Malicious URL Heuristic Scorer (1..100)\n")
+    samples = [
+        "http://192.168.1.10/login.php?user=abc",                       # IP in host
+        "https://accounts-paypal.com/verify",                            # suspicious keyword + hyphen
+        "https://www.bankofamerica.com/login",                           # good-looking (might be legit)
+        "http://free-stuff-now.tk/claim%20prize",                        # suspicious tld + encoded spaces
+        "https://very.long.sub.subdomain.example.com/secure/update",     # many subdomains + keywords
+        "example.com"                                                    # plain and short
+    ]
+
+    # show samples
+    for s in samples:
+        res = score_url(s)
+        pretty_print(res, s)
+        print("-" * 70)
+
+    # interactive input
+    try:
+        while True:
+            u = input("\nEnter a URL to score (blank to exit): ").strip()
+            if not u:
+                break
+            r = score_url(u)
+            pretty_print(r, u)
+    except KeyboardInterrupt:
+        print("\nBye.")
